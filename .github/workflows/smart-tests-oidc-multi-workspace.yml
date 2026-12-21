@@ -1,0 +1,152 @@
+name: Smart Tests OIDC — one repo, two workspaces (LCHIB-772)
+
+# One GitHub repo (one OIDC subject: repo:OWNER/REPO) trusted by two workspaces. Checks that:
+#   1. without a pin, `verify --oidc` refuses to guess (409 listing both workspace IDs);
+#   2. `--workspace <ID>` pins each workspace in turn, and the same token is then accepted by that
+#      workspace's API; a second `verify --oidc` re-points the environment at the other workspace;
+#   3. an ID that does not trust this repo gets a 403 that lists nothing.
+#
+# Setup (see README): register repo:OWNER/REPO in both workspaces, then pass their IDs below.
+
+on:
+  workflow_dispatch:
+    inputs:
+      intake_url:
+        description: 'Intake base URL (public ngrok URL for your local Intake)'
+        required: true
+        default: 'https://scheme-overprice-water.ngrok-free.dev'
+      workspace_id_1:
+        description: 'First workspace ID (Settings → Trusted OIDC subjects)'
+        required: true
+        default: '7eb71d11-0000-4000-8000-0000000000ab'
+      workspace_id_2:
+        description: 'Second workspace ID'
+        required: true
+        default: '7eb71d11-0000-4000-8000-0000000000e7'
+      cli_repo:
+        description: 'smart-tests CLI repository to install from'
+        required: true
+        default: 'cloudbees-oss/smart-tests-cli'
+      cli_ref:
+        description: 'CLI branch with --workspace <ID> support (must be pushed)'
+        required: true
+        default: 'LCHIB-772-1-sub-many-ws-mapping'
+
+jobs:
+  two-workspaces:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # lets the job mint GitHub OIDC id-tokens
+
+    env:
+      SMART_TESTS_BASE_URL: ${{ inputs.intake_url }}
+      WS1: ${{ inputs.workspace_id_1 }}
+      WS2: ${{ inputs.workspace_id_2 }}
+      # ngrok's free tier serves an HTML interstitial unless this header is sent.
+      SMART_TESTS_HTTP_HEADER_NGROK_SKIP_BROWSER_WARNING: 'true'
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # `record build` reads the commit history
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install smart-tests CLI (${{ inputs.cli_repo }}@${{ inputs.cli_ref }})
+        run: |
+          python -m pip install --upgrade pip
+          pip install "git+https://github.com/${{ inputs.cli_repo }}.git@${{ inputs.cli_ref }}"
+          smart-tests verify --help | grep -q -- '--workspace' \
+            || { echo "::error::This CLI has no --workspace option; install the LCHIB-772 branch."; exit 1; }
+
+      - name: Write helpers
+        run: |
+          cat > "$RUNNER_TEMP/oidc.sh" <<'EOF'
+          # Mints a fresh GitHub id-token for the Smart Tests audience into SMART_TESTS_OIDC_TOKEN.
+          mint() {
+            SMART_TESTS_OIDC_TOKEN=$(curl -sSf \
+              -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://app.cloudbees.io/smart-tests" | jq -r .value)
+            echo "::add-mask::$SMART_TESTS_OIDC_TOKEN"
+            export SMART_TESTS_OIDC_TOKEN
+          }
+          # Runs `smart-tests verify --oidc "$@"`; sets OUT (stdout+stderr) and RC.
+          verify_oidc() {
+            set +e; OUT=$(smart-tests verify --oidc "$@" 2>&1); RC=$?; set -e
+            echo "$OUT" | grep -v '^export SMART_TESTS_OIDC_TOKEN='
+            echo "exit code: $RC"
+          }
+          expect() { grep -qF -- "$1" <<<"$OUT" || { echo "::error::expected output to contain: $1"; exit 1; }; }
+          # The final gate: the workspace-scoped API must accept the token for the exported workspace.
+          step_b() {
+            local code
+            code=$(curl -s -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $SMART_TESTS_OIDC_TOKEN" -H 'ngrok-skip-browser-warning: true' \
+              "$SMART_TESTS_BASE_URL/intake/organizations/$SMART_TESTS_ORGANIZATION/workspaces/$SMART_TESTS_WORKSPACE/verification")
+            echo "workspace API for $SMART_TESTS_ORGANIZATION/$SMART_TESTS_WORKSPACE: HTTP $code"
+            [ "$code" = 200 ] || { echo "::error::workspace API rejected the token (HTTP $code)"; exit 1; }
+          }
+          EOF
+          echo "Subject under test: repo:${GITHUB_REPOSITORY}"
+
+      - name: 1. No pin → 409 listing both workspaces
+        run: |
+          set -eo pipefail; . "$RUNNER_TEMP/oidc.sh"
+          mint
+          verify_oidc
+          [ "$RC" -eq 1 ] || { echo "::error::expected exit 1 (409), got $RC"; exit 1; }
+          expect "more than one workspace"
+          expect "ID $WS1"
+          expect "ID $WS2"
+          expect "--workspace=<WORKSPACE_ID>"
+          if grep -q '^export SMART_TESTS_ORGANIZATION' <<<"$OUT"; then
+            echo "::error::a 409 must not export anything"; exit 1
+          fi
+
+      - name: 2. Pin each workspace in turn, in one shell
+        run: |
+          set -eo pipefail; . "$RUNNER_TEMP/oidc.sh"
+          for WS_ID in "$WS1" "$WS2"; do
+            echo "::group::--workspace $WS_ID"
+            mint
+            verify_oidc --workspace "$WS_ID"
+            [ "$RC" -eq 0 ] || { echo "::error::verify --oidc --workspace $WS_ID failed"; exit 1; }
+            if grep -q 'not pinned' <<<"$OUT"; then echo "::error::an ID pin must not warn"; exit 1; fi
+            # eval only the export lines (stdout of a successful verify).
+            eval "$(grep '^export ' <<<"$OUT")"
+            echo "now reporting to $SMART_TESTS_ORGANIZATION/$SMART_TESTS_WORKSPACE"
+            step_b
+            smart-tests record build --build "oidc-$GITHUB_RUN_ID-$WS_ID" \
+              || echo "::warning::record build failed (not part of the OIDC check)"
+            RESOLVED+=("$SMART_TESTS_ORGANIZATION/$SMART_TESTS_WORKSPACE")
+            echo "::endgroup::"
+          done
+          echo "resolved: ${RESOLVED[*]}"
+          [ "${RESOLVED[0]}" != "${RESOLVED[1]}" ] \
+            || { echo "::error::both pins resolved to the same workspace"; exit 1; }
+
+      - name: 3. ID that does not trust this repo → 403, nothing listed
+        run: |
+          set -eo pipefail; . "$RUNNER_TEMP/oidc.sh"
+          mint
+          verify_oidc --workspace 00000000-0000-4000-8000-000000000000
+          [ "$RC" -eq 1 ] || { echo "::error::expected exit 1 (403), got $RC"; exit 1; }
+          expect "does not accept this pipeline's OIDC identity"
+          if grep -qF -e "$WS1" -e "$WS2" <<<"$OUT"; then
+            echo "::error::a 403 must not reveal other workspaces"; exit 1
+          fi
+
+      - name: Debug — raw /intake/oidc/verify responses
+        if: always()
+        run: |
+          set -eo pipefail; . "$RUNNER_TEMP/oidc.sh"
+          mint
+          for q in "" "?workspace=$WS1" "?workspace=$WS2"; do
+            echo "--- POST /intake/oidc/verify$q"
+            curl -sS -X POST "$SMART_TESTS_BASE_URL/intake/oidc/verify$q" \
+              -H "Authorization: Bearer $SMART_TESTS_OIDC_TOKEN" -H 'ngrok-skip-browser-warning: true' \
+              -w '\nHTTP %{http_code}\n'
+          done
